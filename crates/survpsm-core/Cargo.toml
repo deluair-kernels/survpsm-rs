@@ -7,3 +7,6 @@ repository="https://github.com/deluair/survpsm-rs"
 
 [dependencies]
 libm="0.2.16"
+csv="1.4"
+serde_json="1"
+nalgebra={version="0.34",default-features=false,features=["std"]}

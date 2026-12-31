@@ -1,19 +1,25 @@
 # Codebase ledger
 
-Paths below are relative to `crates/survpsm-core/src` unless specified.
+Core paths are relative to `crates/survpsm-core/src`. [Validation tests](../crates/survpsm-core/tests/validation.rs) cover numerical identities and [empirical tests](../crates/survpsm-core/tests/empirical.rs) cover data, inference, and edge cases.
 
-| File | Responsibility | Verified properties |
+| Path | Responsibility | Local evidence |
 |---|---|---|
-| lib.rs, math.rs | Log survival and density, dual arithmetic, incomplete gamma and beta tails, spline bases, cure transforms | Central differences across 39 family/link/shape and cure combinations, nested distribution identities, monotone spline guard |
-| fit.rs | Deterministic starts, BFGS, score-based covariance | Exponential MLE and inverse information, interior generalized F fit, quadrature and cure parameter recovery |
-| reconstruct.rs | KM inversion on half-open intervals with iterative censor correction and integer fallback | Baseline sample size, intermediate risk and event counts, incompatible anchors |
-| switching.rs | Tied log-rank g-estimation, pooled logistic IPCW, secondary-baseline AFT | Known time ratio, cumulative weights, weighted product limit |
-| economic.rs | Age-specific floors, waning, terminal bands, nested partitions, Cholesky PSA and batched exponential integration | Pointwise crossing correction, unit mass, nonnegative occupancy, discount parity, birthday interpolation, covariance rejection, batch remainder |
-| crates/survpsm-cli/src/main.rs | Numeric CSV fitting, survival and fixed-scenario QALYs | Distribution CLI checked independently against SciPy |
-| benchmarks/ | In-process Rust, C and NumPy timings | Exact aggregate equality across the three implementations and repeatability within each implementation |
+| input.rs | Quoted CSV, JSON objects, named or positional fields, missing-value accounting | Invalid values, duplicate headers, partial and empty samples |
+| lib.rs, math.rs | Analytic scores, incomplete gamma and beta tails, exact linear spline continuation, cure transforms | Central differences across 39 combinations, nested distribution identities, monotonicity and SciPy tails |
+| fit.rs | Multi-start BFGS, exact exponential fit, profiled Weibull refinement, conditional windows, observed information | Interior generalized F fit, cure recovery, interval censoring and weekly delayed-entry decomposition |
+| empirical.rs | Tied Kaplan–Meier, Greenwood uncertainty, matched log-rate covariance, packed resampling | Tied censoring and extinction, invalid indices and overflow, trial outcomes checked against R and NumPy |
+| inference.rs | SVD rank checks, HC0–3, CRV1–3, Bartlett HAC, IID refit covariance | Scalar formulas, singleton-cluster identities for two parameters, seed repeatability and rejected degeneracy |
+| reconstruct.rs | Guyot-style KM inversion on half-open intervals | Baseline sample size, intermediate risk and event counts, incompatible anchors |
+| switching.rs | Tied log-rank g-estimation and z statistic, pooled IPCW, secondary-baseline AFT | Known time ratio, cumulative weights, product limit, rank loss, separation and no overlap |
+| economic.rs | Age floors, waning, time to death, partitions, Cholesky and blocked exponential integration | Unit mass, crossing correction, discount parity, birthdays, covariance rejection and threaded remainders |
+| crates/survpsm-cli/src/main.rs | Fits, diagnostics, survival, KM and fixed-scenario QALYs | Twelve fitted OS specifications and projected survival order, independent R and SciPy checks |
+| data/, scripts/export_colon.R | Frozen inputs and paired endpoint construction | [Manifest](../data/MANIFEST.md), dimensions and SHA-256 validation |
+| benchmarks/kernel.rs, reference.c, reference.R, check.py | Native scoped threads and pthreads, vectorized R and NumPy, input generation and timing | Nine runs after warmup, finite and repeatable checksums per engine, every final draw and accurately summed total checked to absolute 1e−10 |
+| benchmarks/validate.R, tables.py | External fit checks and documentation generation | R survfit and survreg comparison, tables rendered from [results.json](../benchmarks/results.json) |
+| scripts/verify.sh | Local release gate | Rejects hosted workflows and tracked runner junk, runs fmt, Clippy with denied warnings, locked release tests, builds and empirical checks |
 
-## Release receipt
+## Interpretation and limits
 
-`scripts/verify.sh` exited 0 on the host recorded in [results.json](../benchmarks/results.json). Formatting and Clippy passed. All 14 release integration tests in [validation.rs](../crates/survpsm-core/tests/validation.rs) passed. SciPy checked 70 survival probabilities at relative tolerance 1e−10 and absolute tolerance 1e−13. The seeded 100,000-draw PSA returned the same raw sum in all languages, or 273992165429 micro-QALYs after rounding. The script rejects hosted workflow files and regenerates timings on each run.
+The original benchmark used fixed synthetic log hazards and scalar C. Both current workloads start from the same 929 paired patients. The patient-week test expands the actual follow-up into time intervals without increasing the number of independent subjects. The bootstrap uses 100,000 independent index vectors, each of length 929. Rust, Clang and NumPy check that both endpoints' totals fit in two 32-bit fields before summing. R sums columns directly. Each timing excludes calibration and file I/O. The Python driver uses math.fsum on each engine's final output vector to isolate kernel error from reduction order.
 
-These checks establish implementation identities on the tested inputs. They do not establish equivalence to complete R or Stata analyses. The lognormal quadrature case exercises a limiting generalized F fit without requiring interior convergence. A separate F(2,2) quadrature case requires convergence and positive-definite covariance.
+The clinical cross-check compares five-year OS, its Greenwood standard error, number at risk, Weibull log scale, log shape and maximized log likelihood. R uses the reciprocal Weibull shape as the survreg scale. The two parameterizations are converted before comparison. The remaining extrapolations check numerical convergence and survival order. These checks provide no external evidence for the model tails, cure fractions, causal assumptions, or utilities.

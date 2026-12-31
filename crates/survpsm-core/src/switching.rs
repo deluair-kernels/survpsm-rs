@@ -25,11 +25,62 @@ pub fn counterfactual(row: Subject, psi: f64, recensor: bool) -> Result<Observat
     } else {
         f64::INFINITY
     };
+    if !(t.min(end) > 0. && t.min(end).is_finite()) {
+        return Err("invalid adjusted time");
+    }
     Ok(Observation {
         time: t.min(end),
         event: row.event && t <= end,
         weight: 1.,
     })
+}
+/// Hypergeometric log-rank statistic, including tied event correction.
+/// Evaluate across a grid to diagnose multiple roots and loss of support.
+pub fn rpsftm_z(rows: &[Subject], psi: f64, recensor: bool) -> Result<f64> {
+    logrank(rows, psi, recensor, &mut Vec::with_capacity(rows.len()))
+}
+fn logrank(
+    rows: &[Subject],
+    psi: f64,
+    recensor: bool,
+    sample: &mut Vec<(Observation, bool)>,
+) -> Result<f64> {
+    sample.clear();
+    for &r in rows {
+        sample.push((counterfactual(r, psi, recensor)?, r.treated_arm))
+    }
+    sample.sort_unstable_by(|a, b| a.0.time.total_cmp(&b.0.time));
+    let mut risk = rows.len();
+    let mut arm = rows.iter().filter(|r| r.treated_arm).count();
+    let mut s = 0.;
+    let mut variance = 0.;
+    let mut i = 0;
+    while i < rows.len() {
+        let mut j = i;
+        let (mut deaths, mut obs, mut leave) = (0, 0, 0);
+        while j < rows.len() && sample[i].0.time == sample[j].0.time {
+            let (o, a) = sample[j];
+            leave += a as usize;
+            if o.event {
+                deaths += 1;
+                obs += a as usize
+            }
+            j += 1
+        }
+        if risk > 1 {
+            let p = arm as f64 / risk as f64;
+            variance += deaths as f64 * p * (1. - p) * (risk - deaths) as f64 / (risk - 1) as f64
+        }
+        s += obs as f64 - deaths as f64 * arm as f64 / risk as f64;
+        arm -= leave;
+        risk -= j - i;
+        i = j
+    }
+    if variance > 0. {
+        Ok(s / variance.sqrt())
+    } else {
+        Err("uninformative risk sets")
+    }
 }
 /// Bisection of the randomized-arm log-rank score with tied events.
 pub fn rpsftm(rows: &[Subject], mut lo: f64, mut hi: f64, recensor: bool) -> Result<f64> {
@@ -37,41 +88,7 @@ pub fn rpsftm(rows: &[Subject], mut lo: f64, mut hi: f64, recensor: bool) -> Res
         return Err("invalid bracket");
     }
     let mut sample = Vec::with_capacity(rows.len());
-    let mut score = |psi| {
-        sample.clear();
-        for &r in rows {
-            sample.push((counterfactual(r, psi, recensor)?, r.treated_arm))
-        }
-        sample.sort_unstable_by(|a, b| a.0.time.total_cmp(&b.0.time));
-        let mut risk = rows.len();
-        let mut arm = rows.iter().filter(|r| r.treated_arm).count();
-        let mut s = 0.;
-        let mut informative = false;
-        let mut i = 0;
-        while i < rows.len() {
-            let mut j = i;
-            let (mut deaths, mut obs, mut leave) = (0, 0, 0);
-            while j < rows.len() && sample[i].0.time == sample[j].0.time {
-                let (o, a) = sample[j];
-                leave += a as usize;
-                if o.event {
-                    deaths += 1;
-                    obs += a as usize
-                }
-                j += 1
-            }
-            informative |= deaths > 0 && arm > 0 && arm < risk;
-            s += obs as f64 - deaths as f64 * arm as f64 / risk as f64;
-            arm -= leave;
-            risk -= j - i;
-            i = j
-        }
-        if informative {
-            Ok(s)
-        } else {
-            Err("uninformative risk sets")
-        }
-    };
+    let mut score = |psi| logrank(rows, psi, recensor, &mut sample);
     let a = score(lo)?;
     let b = score(hi)?;
     if a * b > 0. || a == b {
@@ -117,6 +134,12 @@ pub fn ipcw(rows: &[Period], cap: f64) -> Result<(Fit, Vec<f64>)> {
     {
         return Err("invalid period history");
     }
+    if n == 0 || n > MAX || rows.iter().all(|r| r.switched == rows[0].switched) {
+        return Err("unidentified switch model");
+    }
+    inference::full_rank(nalgebra::DMatrix::from_fn(rows.len(), n, |i, j| {
+        rows[i].covariates[j]
+    }))?;
     let predict =
         |p: &[f64], r: &Period| p.iter().zip(r.covariates).map(|(a, b)| a * b).sum::<f64>();
     let fit = fit::maximize(&vec![0.; n], |p, g| {
@@ -132,6 +155,18 @@ pub fn ipcw(rows: &[Period], cap: f64) -> Result<(Fit, Vec<f64>)> {
         }
         Ok(ll)
     })?;
+    if !fit.converged {
+        return Err("switch fit did not converge");
+    }
+    let probabilities = rows
+        .iter()
+        .map(|r| 1. / (1. + (-predict(&fit.coefficients, r)).exp()));
+    if probabilities
+        .zip(rows)
+        .all(|(p, r)| if r.switched { p > 0.5 } else { p < 0.5 })
+    {
+        return Err("complete separation in switch model");
+    }
     let mut last = None;
     let mut w = 1.;
     let mut out = Vec::with_capacity(rows.len());
@@ -145,6 +180,9 @@ pub fn ipcw(rows: &[Period], cap: f64) -> Result<(Fit, Vec<f64>)> {
         } else {
             (w * (1. + predict(&fit.coefficients, r).exp())).min(cap)
         };
+        if !w.is_finite() {
+            return Err("weight overflow");
+        }
         out.push(w)
     }
     Ok((fit, out))
@@ -168,6 +206,18 @@ pub fn two_stage(rows: &[Stage]) -> Result<(Fit, Vec<Observation>)> {
     {
         return Err("invalid stage data");
     }
+    if n > MAX {
+        return Err("too many stage parameters");
+    }
+    inference::full_rank(nalgebra::DMatrix::from_fn(
+        rows.len(),
+        n - 1,
+        |i, j| match j {
+            0 => 1.,
+            1 => u8::from(rows[i].switched) as f64,
+            _ => rows[i].controls[j - 2],
+        },
+    ))?;
     let mut init = vec![0.; n];
     init[0] = rows.iter().map(|r| r.post.ln()).sum::<f64>() / rows.len() as f64;
     let fit = fit::maximize(&init, |p, g| {
@@ -198,8 +248,11 @@ pub fn two_stage(rows: &[Stage]) -> Result<(Fit, Vec<Observation>)> {
         }
         Ok(ll)
     })?;
+    if !fit.converged {
+        return Err("stage fit did not converge");
+    }
     let ratio = (-fit.coefficients[1]).exp();
-    let adjusted = rows
+    let adjusted: Vec<_> = rows
         .iter()
         .map(|r| Observation {
             time: r.baseline + r.post * if r.switched { ratio } else { 1. },
@@ -207,6 +260,9 @@ pub fn two_stage(rows: &[Stage]) -> Result<(Fit, Vec<Observation>)> {
             weight: 1.,
         })
         .collect();
+    if adjusted.iter().any(|o| !o.time.is_finite() || o.time <= 0.) {
+        return Err("invalid adjusted time");
+    }
     Ok((fit, adjusted))
 }
 /// Weighted product limit on a common discrete follow-up grid, one row per

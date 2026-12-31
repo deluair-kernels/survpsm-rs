@@ -255,16 +255,16 @@ impl ExponentialPsm {
         }
         let a = (-(pfs_rate.max(os_rate) + self.discount) * self.step).exp();
         let b = (-(os_rate + self.discount) * self.step).exp();
-        let (mut p, mut o) = (1., 1.);
+        let (mut p, mut o) = (self.utility[0] - self.utility[1], self.utility[1]);
         let mut sum = 0.5 * self.utility[0];
         for _ in 1..self.cycles {
             p *= a;
             o *= b;
-            sum += p * self.utility[0] + (o - p) * self.utility[1]
+            sum += p + o
         }
         p *= a;
         o *= b;
-        Ok(self.step * (sum + 0.5 * (p * self.utility[0] + (o - p) * self.utility[1])))
+        Ok(self.step * (sum + 0.5 * (p + o)))
     }
 }
 impl ExponentialPsm {
@@ -286,21 +286,20 @@ impl ExponentialPsm {
                 a[i] = (-(x.max(y) + self.discount) * self.step).exp();
                 b[i] = (-(y + self.discount) * self.step).exp();
             }
-            let mut p = [1.; 8];
-            let mut o = [1.; 8];
+            let mut p = [self.utility[0] - self.utility[1]; 8];
+            let mut o = [self.utility[1]; 8];
             let mut s = [0.5 * self.utility[0]; 8];
             for _ in 1..self.cycles {
                 for i in 0..8 {
                     p[i] *= a[i];
                     o[i] *= b[i];
-                    s[i] += p[i] * self.utility[0] + (o[i] - p[i]) * self.utility[1]
+                    s[i] += p[i] + o[i]
                 }
             }
             for i in 0..8 {
                 p[i] *= a[i];
                 o[i] *= b[i];
-                result[i] = self.step
-                    * (s[i] + 0.5 * (p[i] * self.utility[0] + (o[i] - p[i]) * self.utility[1]))
+                result[i] = self.step * (s[i] + 0.5 * (p[i] + o[i]))
             }
         }
         for (&[x, y], v) in tail.iter().zip(rest) {
@@ -358,5 +357,43 @@ impl Cholesky {
         }
         Self::new(n, &inverse)?;
         Ok(inverse)
+    }
+}
+
+impl ExponentialPsm {
+    /// Generate paired hazards in cache-sized chunks and integrate each draw.
+    /// The generator receives the global start index and must fill the whole slice.
+    pub fn qaly_draws(
+        &self,
+        out: &mut [f64],
+        workers: usize,
+        generate: impl Fn(usize, &mut [[f64; 2]]) -> Result<()> + Sync,
+    ) -> Result<()> {
+        if workers == 0 || out.is_empty() {
+            return Err("invalid batch");
+        }
+        let chunk = out
+            .len()
+            .div_ceil(workers.min(std::thread::available_parallelism().map_or(1, usize::from)));
+        let generate = &generate;
+        std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            for (i, values) in out.chunks_mut(chunk).enumerate() {
+                tasks.push(scope.spawn(move || {
+                    const BLOCK: usize = 512;
+                    let mut rates = [[0.; 2]; BLOCK];
+                    for (j, part) in values.chunks_mut(BLOCK).enumerate() {
+                        let r = &mut rates[..part.len()];
+                        generate(i * chunk + j * BLOCK, r)?;
+                        self.qaly_batch(r, part)?;
+                    }
+                    Ok(())
+                }));
+            }
+            for task in tasks {
+                task.join().map_err(|_| "worker failed")??
+            }
+            Ok(())
+        })
     }
 }

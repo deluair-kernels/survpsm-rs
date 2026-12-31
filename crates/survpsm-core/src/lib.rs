@@ -49,6 +49,14 @@ fn spline(x: f64, k: &[f64], p: &[D]) -> (D, D) {
     let mut d = p[1];
     for (i, &h) in k[1..k.len() - 1].iter().enumerate() {
         let w = (b - h) / (b - a);
+        // Continue the exact linear right tail without subtracting large cubes.
+        if x >= b {
+            let slope = -3. * (b - h) * (h - a);
+            let at_b = (b - h) * ((b - h).powi(2) - (b - a).powi(2));
+            y = y + p[i + 2] * c(at_b + slope * (x - b));
+            d = d + p[i + 2] * c(slope);
+            continue;
+        }
         for (t, v) in [(h, 1.), (a, -w), (b, w - 1.)] {
             let u = (x - t).max(0.);
             let l = p[i + 2] * c(v * u * u);
@@ -210,16 +218,44 @@ impl Model<'_> {
         if data.is_empty() || g.len() != p.len() || p.is_empty() {
             return Err("invalid dimensions");
         }
+        if matches!(self.family, Family::Weibull) && self.cure == Cure::None {
+            self.params(p, MAX)?;
+            let k = p[1].exp();
+            let (mut ll, mut a, mut b) = (0., 0., 0.);
+            for o in data {
+                if !(o.time > 0. && o.time.is_finite() && o.weight > 0. && o.weight.is_finite()) {
+                    return Err("invalid observation");
+                }
+                let t = o.time.ln();
+                let z = k * (t - p[0]);
+                let h = z.exp();
+                let d = u8::from(o.event) as f64;
+                ll += o.weight * (d * (p[1] + z - t) - h);
+                a += o.weight * (h - d);
+                b += o.weight * (d + z * (d - h));
+            }
+            g[0] = k * a;
+            g[1] = b;
+            if !ll.is_finite() || !g.iter().all(|x| x.is_finite()) {
+                return Err("nonfinite log likelihood");
+            }
+            return Ok(ll);
+        }
         let mut value = 0.;
         for (i, gi) in g.iter_mut().enumerate() {
             let v = self.params(p, i)?;
             let mut sum = c(0.);
+            let mut error = c(0.);
             for o in data {
                 if !(o.time > 0. && o.time.is_finite() && o.weight > 0. && o.weight.is_finite()) {
                     return Err("invalid observation");
                 }
                 let (s, f) = self.eval(o.time, &v);
-                sum = sum + c(o.weight) * if o.event { f } else { s }
+                let term = c(o.weight) * if o.event { f } else { s };
+                let add = term - error;
+                let next = sum + add;
+                error = (next - sum) - add;
+                sum = next;
             }
             if !sum.0.is_finite() || !sum.1.is_finite() {
                 return Err("nonfinite log likelihood");
@@ -230,3 +266,6 @@ impl Model<'_> {
         Ok(value)
     }
 }
+pub mod empirical;
+pub mod inference;
+pub mod input;
