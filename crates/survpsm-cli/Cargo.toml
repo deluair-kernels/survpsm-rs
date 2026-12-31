@@ -1,0 +1,15 @@
+[package]
+name="survpsm-cli"
+version="0.1.0"
+edition="2021"
+license="MIT"
+repository="https://github.com/deluair/survpsm-rs"
+
+[dependencies]
+survpsm-core={path="../survpsm-core"}
+[[bin]]
+name="survpsm"
+path="src/main.rs"
+[[bin]]
+name="kernel"
+path="../../benchmarks/kernel.rs"
